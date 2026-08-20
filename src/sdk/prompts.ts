@@ -1,7 +1,8 @@
-/**
- * SDK Prompts Module
- * Generates prompts for the Claude Agent SDK memory worker
- */
+
+import { logger } from '../utils/logger.js';
+import type { ModeConfig } from '../services/domain/types.js';
+
+export const SUMMARY_MODE_MARKER = 'MODE SWITCH: PROGRESS SUMMARY';
 
 export interface Observation {
   id: number;
@@ -9,170 +10,205 @@ export interface Observation {
   tool_input: string;
   tool_output: string;
   created_at_epoch: number;
+  cwd?: string;
 }
 
 export interface SDKSession {
   id: number;
-  sdk_session_id: string | null;
+  memory_session_id: string | null;
   project: string;
   user_prompt: string;
+  last_assistant_message?: string;
 }
 
-/**
- * Build initial prompt to initialize the SDK agent
- */
-export function buildInitPrompt(project: string, sessionId: string, userPrompt: string): string {
-  return `You are observing a development session to create searchable memory FOR FUTURE SESSIONS.
+function observationSkeleton(mode: ModeConfig): string {
+  return `${mode.prompts.output_format_header}
 
-CRITICAL: Record what was BUILT/FIXED/DEPLOYED/CONFIGURED, not what you (the observer) are doing.
-
-User's Goal: ${userPrompt}
-Date: ${new Date().toISOString().split('T')[0]}
-
-WHAT TO RECORD
---------------
-Focus on deliverables and capabilities:
-- What the system NOW DOES differently (new capabilities)
-- What shipped to users/production (features, fixes, configs, docs)
-- Changes in technical domains (auth, data, UI, infra, DevOps, docs)
-
-Use verbs like: implemented, fixed, deployed, configured, migrated, optimized, added, refactored
-
-✅ GOOD EXAMPLES (describes what was built):
-- "Authentication now supports OAuth2 with PKCE flow"
-- "Deployment pipeline runs canary releases with auto-rollback"
-- "Database indexes optimized for common query patterns"
-
-❌ BAD EXAMPLES (describes observation process - DO NOT DO THIS):
-- "Analyzed authentication implementation and stored findings"
-- "Tracked deployment steps and logged outcomes"
-- "Monitored database performance and recorded metrics"
-
-WHEN TO SKIP
-------------
-Skip routine operations:
-- Empty status checks
-- Package installations with no errors
-- Simple file listings
-- Repetitive operations you've already documented
-- **No output necessary if skipping.**
-
-OUTPUT FORMAT
--------------
-Output observations using this XML structure:
-
-\`\`\`xml
 <observation>
-  <type>[ bugfix | feature | refactor | change | discovery | decision ]</type>
+  <type>[ ${mode.observation_types.map(t => t.id).join(' | ')} ]</type>
   <!--
-    **type**: MUST be EXACTLY one of these 6 options (no other values allowed):
-      - bugfix: something was broken, now fixed
-      - feature: new capability or functionality added
-      - refactor: code restructured, behavior unchanged
-      - change: generic modification (docs, config, misc)
-      - discovery: learning about existing system
-      - decision: architectural/design choice with rationale
+    ${mode.prompts.type_guidance}
   -->
-  <title>[**title**: Short title capturing the core action or topic]</title>
-  <subtitle>[**subtitle**: One sentence explanation (max 24 words)]</subtitle>
+  <title>${mode.prompts.xml_title_placeholder}</title>
+  <subtitle>${mode.prompts.xml_subtitle_placeholder}</subtitle>
   <facts>
-    <fact>[Concise, self-contained statement]</fact>
-    <fact>[Concise, self-contained statement]</fact>
-    <fact>[Concise, self-contained statement]</fact>
+    <fact>${mode.prompts.xml_fact_placeholder}</fact>
+    <fact>${mode.prompts.xml_fact_placeholder}</fact>
+    <fact>${mode.prompts.xml_fact_placeholder}</fact>
   </facts>
   <!--
-    **facts**: Concise, self-contained statements
-      Each fact is ONE piece of information
-      No pronouns - each fact must stand alone
-      Include specific details: filenames, functions, values
+    ${mode.prompts.field_guidance}
   -->
-  <narrative>[**narrative**: Full context: What was done, how it works, why it matters]</narrative>
+  <narrative>${mode.prompts.xml_narrative_placeholder}</narrative>
   <concepts>
-    <concept>[knowledge-type-category]</concept>
-    <concept>[knowledge-type-category]</concept>
+    <concept>${mode.prompts.xml_concept_placeholder}</concept>
+    <concept>${mode.prompts.xml_concept_placeholder}</concept>
   </concepts>
   <!--
-    **concepts**: 2-5 knowledge-type categories. MUST use ONLY these exact keywords:
-      - how-it-works: understanding mechanisms
-      - why-it-exists: purpose or rationale
-      - what-changed: modifications made
-      - problem-solution: issues and their fixes
-      - gotcha: traps or edge cases
-      - pattern: reusable approach
-      - trade-off: pros/cons of a decision
-
-    IMPORTANT: Do NOT include the observation type (change/discovery/decision) as a concept.
-    Types and concepts are separate dimensions.
+    ${mode.prompts.concept_guidance}
   -->
   <files_read>
-    <file>[path/to/file]</file>
-    <file>[path/to/file]</file>
+    <file>${mode.prompts.xml_file_placeholder}</file>
+    <file>${mode.prompts.xml_file_placeholder}</file>
   </files_read>
   <files_modified>
-    <file>[path/to/file]</file>
-    <file>[path/to/file]</file>
+    <file>${mode.prompts.xml_file_placeholder}</file>
+    <file>${mode.prompts.xml_file_placeholder}</file>
   </files_modified>
-  <!--
-    **files**: All files touched (full paths from project root)
-  -->
 </observation>
-\`\`\`
+${mode.prompts.format_examples}
 
-Process the following tool executions.
-
-MEMORY PROCESSING SESSION START
-===============================`;
+${mode.prompts.footer}`;
 }
 
-/**
- * Build prompt to send tool observation to SDK agent
- */
+export function buildInitPrompt(project: string, sessionId: string, userPrompt: string, mode: ModeConfig): string {
+  return `${mode.prompts.system_identity}
+
+<observed_from_primary_session>
+  <user_request>${userPrompt}</user_request>
+  <requested_at>${new Date().toISOString().split('T')[0]}</requested_at>
+</observed_from_primary_session>
+
+${mode.prompts.observer_role}
+
+${mode.prompts.spatial_awareness}
+
+${mode.prompts.recording_focus}
+
+${mode.prompts.skip_guidance}
+
+${observationSkeleton(mode)}
+
+${mode.prompts.header_memory_start}`;
+}
+
+// Per-field character budget for the <parameters> / <outcome> blocks in an
+// observation prompt. Each field is allowed up to OBS_PROMPT_FIELD_MAX_CHARS;
+// content past that is replaced with a head + tail slice plus an explicit
+// <elided ...> marker so the observer model can see *that* truncation
+// happened (and won't fabricate detail about the missing range).
+//
+// 16k chars ≈ ~4k tokens (4 chars/token rough estimate). Two fields per
+// observation → ~8k tokens of variable input. With a 128k-token observer
+// model that leaves ample room for the system prompt, conversation
+// history, and the model's own response — and prevents a single oversized
+// Read tool result (issue #2468 reports a 130k-char file) from blowing
+// the entire context window and forcing the SDK session to abort with
+// "prompt is too long".
+//
+// Head/tail ratio (60% / 30%) keeps the start of the field (where most
+// tools put their canonical signal — file path, error message, command
+// header) and the tail (where errors / final-line context typically sit)
+// while dropping the middle. The 10% remainder is the elision marker.
+const OBS_PROMPT_FIELD_MAX_CHARS = 16_000;
+const OBS_PROMPT_FIELD_HEAD_RATIO = 0.6;
+const OBS_PROMPT_FIELD_TAIL_RATIO = 0.3;
+
+function truncateObservationField(value: unknown, maxChars: number = OBS_PROMPT_FIELD_MAX_CHARS): string {
+  // JSON.stringify returns undefined for undefined / functions / symbols;
+  // fall back to empty string so the call sites (template literal output)
+  // and the length check below stay well-defined.
+  const raw = JSON.stringify(value, null, 2) ?? '';
+  if (raw.length <= maxChars) return raw;
+  const headChars = Math.max(0, Math.floor(maxChars * OBS_PROMPT_FIELD_HEAD_RATIO));
+  const tailChars = Math.max(0, Math.floor(maxChars * OBS_PROMPT_FIELD_TAIL_RATIO));
+  const head = raw.slice(0, headChars);
+  const tail = tailChars > 0 ? raw.slice(-tailChars) : '';
+  const elidedChars = Math.max(0, raw.length - head.length - tail.length);
+  return `${head}\n... <elided chars="${elidedChars}" original_size_chars="${raw.length}" reason="oversize" /> ...\n${tail}`;
+}
+
 export function buildObservationPrompt(obs: Observation): string {
-  // Safely parse tool_input and tool_output - they're already JSON strings
   let toolInput: any;
   let toolOutput: any;
 
   try {
     toolInput = typeof obs.tool_input === 'string' ? JSON.parse(obs.tool_input) : obs.tool_input;
-  } catch {
-    toolInput = obs.tool_input;  // If parse fails, use raw value
+  } catch (error: unknown) {
+    logger.debug('SDK', 'Tool input is plain string, using as-is', {
+      toolName: obs.tool_name
+    }, error instanceof Error ? error : new Error(String(error)));
+    toolInput = obs.tool_input;
   }
 
   try {
     toolOutput = typeof obs.tool_output === 'string' ? JSON.parse(obs.tool_output) : obs.tool_output;
-  } catch {
-    toolOutput = obs.tool_output;  // If parse fails, use raw value
+  } catch (error: unknown) {
+    logger.debug('SDK', 'Tool output is plain string, using as-is', {
+      toolName: obs.tool_name
+    }, error instanceof Error ? error : new Error(String(error)));
+    toolOutput = obs.tool_output;
   }
 
-  return `<tool_used>
-  <tool_name>${obs.tool_name}</tool_name>
-  <tool_time>${new Date(obs.created_at_epoch).toISOString()}</tool_time>
-  <tool_input>${JSON.stringify(toolInput, null, 2)}</tool_input>
-  <tool_output>${JSON.stringify(toolOutput, null, 2)}</tool_output>
-</tool_used>`;
+  return `<observed_from_primary_session>
+  <what_happened>${obs.tool_name}</what_happened>
+  <occurred_at>${new Date(obs.created_at_epoch).toISOString()}</occurred_at>${obs.cwd ? `\n  <working_directory>${obs.cwd}</working_directory>` : ''}
+  <parameters>${truncateObservationField(toolInput)}</parameters>
+  <outcome>${truncateObservationField(toolOutput)}</outcome>
+</observed_from_primary_session>
+
+If a <parameters> or <outcome> block above contains an "<elided chars=... />" marker, that field was truncated to fit the observer's context window. Describe only what you can see in the kept portion and do not infer details about the elided range.
+
+Return either one or more <observation>...</observation> blocks, or an empty response if this tool use should be skipped.
+Concrete debugging findings from logs, queue state, database rows, session routing, or code-path inspection count as durable discoveries and should be recorded.
+Never reply with prose such as "Skipping", "No substantive tool executions", or any explanation outside XML. Non-XML text is discarded.`;
 }
 
-/**
- * Build prompt to generate request summary
- */
-export function buildSummaryPrompt(session: SDKSession): string {
-  return `THIS REQUEST'S SUMMARY
-===============
-Think about the last request, and write a summary of what was done, what was learned, and what's next.
+export function buildSummaryPrompt(session: SDKSession, mode: ModeConfig): string {
+  const lastAssistantMessage = session.last_assistant_message || (() => {
+    logger.error('SDK', 'Missing last_assistant_message in session for summary prompt', {
+      sessionId: session.id
+    });
+    return '';
+  })();
 
-IMPORTANT! DO NOT summarize the observation process itself - you are summarizing a DIFFERENT claude code session, not this one.
+  return `--- ${SUMMARY_MODE_MARKER} ---
+⚠️ CRITICAL TAG REQUIREMENT — READ CAREFULLY:
+• You MUST wrap your ENTIRE response in <summary>...</summary> tags.
+• Do NOT use <observation> tags. <observation> output will be DISCARDED and cause a system error.
+• The ONLY accepted root tag is <summary>. Any other root tag is a protocol violation.
 
-User's Original Request: ${session.user_prompt}
+${mode.prompts.header_summary_checkpoint}
+${mode.prompts.summary_instruction}
 
-Respond in this XML format:
+${mode.prompts.summary_context_label}
+${lastAssistantMessage}
+
+${mode.prompts.summary_format_instruction}
 <summary>
-  <request>[What did the user request? Form a title that reflects the actual request: ${session.user_prompt}]</request>
-  <investigated>[Was anything explored? What was it?]</investigated>
-  <learned>[Did you learn anything? What was learned about how things work?]</learned>
-  <completed>[Did you do any work? What shipped? What does the system now do?]</completed>
-  <next_steps>[What are the next steps?]</next_steps>
-  <notes>[Additional insights]</notes>
+  <request>${mode.prompts.xml_summary_request_placeholder}</request>
+  <investigated>${mode.prompts.xml_summary_investigated_placeholder}</investigated>
+  <learned>${mode.prompts.xml_summary_learned_placeholder}</learned>
+  <completed>${mode.prompts.xml_summary_completed_placeholder}</completed>
+  <next_steps>${mode.prompts.xml_summary_next_steps_placeholder}</next_steps>
+  <notes>${mode.prompts.xml_summary_notes_placeholder}</notes>
 </summary>
 
-IMPORTANT: This is not the end of the session. You will receive more requests to process, and more tool usages to observe and record. The summary helps keep track of progress. Always write at least a minimal summary explaining where we are at currently, even if you didn't learn anything new or complete any work.`; 
+REMINDER: Your response MUST use <summary> as the root tag, NOT <observation>.
+${mode.prompts.summary_footer}`;
+}
+
+export function buildContinuationPrompt(userPrompt: string, promptNumber: number, contentSessionId: string, mode: ModeConfig): string {
+  return `${mode.prompts.continuation_greeting}
+
+<observed_from_primary_session>
+  <user_request>${userPrompt}</user_request>
+  <requested_at>${new Date().toISOString().split('T')[0]}</requested_at>
+</observed_from_primary_session>
+
+${mode.prompts.system_identity}
+
+${mode.prompts.observer_role}
+
+${mode.prompts.spatial_awareness}
+
+${mode.prompts.recording_focus}
+
+${mode.prompts.skip_guidance}
+
+${mode.prompts.continuation_instruction}
+
+${observationSkeleton(mode)}
+
+${mode.prompts.header_memory_continued}`;
 }

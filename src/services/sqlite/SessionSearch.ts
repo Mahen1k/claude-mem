@@ -1,5 +1,9 @@
-import Database from 'better-sqlite3';
+import { Database } from 'bun:sqlite';
+import { TableNameRow } from '../../types/database.js';
 import { DATA_DIR, DB_PATH, ensureDir } from '../../shared/paths.js';
+import { logger } from '../../utils/logger.js';
+import { isDirectChild } from '../../shared/path-utils.js';
+import { AppError } from '../server/ErrorHandler.js';
 import {
   ObservationSearchResult,
   SessionSummarySearchResult,
@@ -7,153 +11,146 @@ import {
   SearchOptions,
   SearchFilters,
   DateRange,
-  ObservationRow,
-  UserPromptRow
+  ObservationRow
 } from './types.js';
+import { DEFAULT_PLATFORM_SOURCE, normalizePlatformSource } from '../../shared/platform-source.js';
+import { applySqliteConnectionPragmas } from './connection.js';
 
-/**
- * Search interface for session-based memory
- * Provides FTS5 full-text search and structured queries for sessions, observations, and summaries
- */
 export class SessionSearch {
-  private db: Database.Database;
+  private db: Database;
 
-  constructor(dbPath?: string) {
-    if (!dbPath) {
+  private static readonly MISSING_SEARCH_INPUT_MESSAGE = 'Either query or filters required for search';
+
+  constructor(dbPathOrDb: string | Database = DB_PATH) {
+    if (dbPathOrDb instanceof Database) {
+      this.db = dbPathOrDb;
+    } else {
       ensureDir(DATA_DIR);
-      dbPath = DB_PATH;
+      this.db = new Database(dbPathOrDb);
     }
-    this.db = new Database(dbPath);
-    this.db.pragma('journal_mode = WAL');
 
-    // Ensure FTS tables exist
+    applySqliteConnectionPragmas(this.db);
+
+    this._fts5Available = this.isFts5Available();
+
     this.ensureFTSTables();
   }
 
-  /**
-   * Ensure FTS5 tables exist (inline migration)
-   */
+  private _fts5Available: boolean;
+
   private ensureFTSTables(): void {
+    const tables = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%_fts'").all() as TableNameRow[];
+    const hasFTS = tables.some(t => t.name === 'observations_fts' || t.name === 'session_summaries_fts');
+
+    if (hasFTS) {
+      return;
+    }
+
+    if (!this.isFts5Available()) {
+      logger.warn('DB', 'FTS5 not available on this platform — skipping FTS table creation (search uses ChromaDB)');
+      return;
+    }
+
+    logger.info('DB', 'Creating FTS5 tables');
+
     try {
-      // Check if FTS tables already exist
-      const tables = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%_fts'").all() as any[];
-      const hasFTS = tables.some((t: any) => t.name === 'observations_fts' || t.name === 'session_summaries_fts');
-
-      if (hasFTS) {
-        // Already migrated
-        return;
-      }
-
-      console.error('[SessionSearch] Creating FTS5 tables...');
-
-      // Create observations_fts virtual table
-      this.db.exec(`
-        CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts USING fts5(
-          title,
-          subtitle,
-          narrative,
-          text,
-          facts,
-          concepts,
-          content='observations',
-          content_rowid='id'
-        );
-      `);
-
-      // Populate with existing data
-      this.db.exec(`
-        INSERT INTO observations_fts(rowid, title, subtitle, narrative, text, facts, concepts)
-        SELECT id, title, subtitle, narrative, text, facts, concepts
-        FROM observations;
-      `);
-
-      // Create triggers for observations
-      this.db.exec(`
-        CREATE TRIGGER IF NOT EXISTS observations_ai AFTER INSERT ON observations BEGIN
-          INSERT INTO observations_fts(rowid, title, subtitle, narrative, text, facts, concepts)
-          VALUES (new.id, new.title, new.subtitle, new.narrative, new.text, new.facts, new.concepts);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS observations_ad AFTER DELETE ON observations BEGIN
-          INSERT INTO observations_fts(observations_fts, rowid, title, subtitle, narrative, text, facts, concepts)
-          VALUES('delete', old.id, old.title, old.subtitle, old.narrative, old.text, old.facts, old.concepts);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS observations_au AFTER UPDATE ON observations BEGIN
-          INSERT INTO observations_fts(observations_fts, rowid, title, subtitle, narrative, text, facts, concepts)
-          VALUES('delete', old.id, old.title, old.subtitle, old.narrative, old.text, old.facts, old.concepts);
-          INSERT INTO observations_fts(rowid, title, subtitle, narrative, text, facts, concepts)
-          VALUES (new.id, new.title, new.subtitle, new.narrative, new.text, new.facts, new.concepts);
-        END;
-      `);
-
-      // Create session_summaries_fts virtual table
-      this.db.exec(`
-        CREATE VIRTUAL TABLE IF NOT EXISTS session_summaries_fts USING fts5(
-          request,
-          investigated,
-          learned,
-          completed,
-          next_steps,
-          notes,
-          content='session_summaries',
-          content_rowid='id'
-        );
-      `);
-
-      // Populate with existing data
-      this.db.exec(`
-        INSERT INTO session_summaries_fts(rowid, request, investigated, learned, completed, next_steps, notes)
-        SELECT id, request, investigated, learned, completed, next_steps, notes
-        FROM session_summaries;
-      `);
-
-      // Create triggers for session_summaries
-      this.db.exec(`
-        CREATE TRIGGER IF NOT EXISTS session_summaries_ai AFTER INSERT ON session_summaries BEGIN
-          INSERT INTO session_summaries_fts(rowid, request, investigated, learned, completed, next_steps, notes)
-          VALUES (new.id, new.request, new.investigated, new.learned, new.completed, new.next_steps, new.notes);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS session_summaries_ad AFTER DELETE ON session_summaries BEGIN
-          INSERT INTO session_summaries_fts(session_summaries_fts, rowid, request, investigated, learned, completed, next_steps, notes)
-          VALUES('delete', old.id, old.request, old.investigated, old.learned, old.completed, old.next_steps, old.notes);
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS session_summaries_au AFTER UPDATE ON session_summaries BEGIN
-          INSERT INTO session_summaries_fts(session_summaries_fts, rowid, request, investigated, learned, completed, next_steps, notes)
-          VALUES('delete', old.id, old.request, old.investigated, old.learned, old.completed, old.next_steps, old.notes);
-          INSERT INTO session_summaries_fts(rowid, request, investigated, learned, completed, next_steps, notes)
-          VALUES (new.id, new.request, new.investigated, new.learned, new.completed, new.next_steps, new.notes);
-        END;
-      `);
-
-      console.error('[SessionSearch] FTS5 tables created successfully');
-    } catch (error: any) {
-      console.error('[SessionSearch] FTS migration error:', error.message);
+      this.createFTSTablesAndTriggers();
+      logger.info('DB', 'FTS5 tables created successfully');
+    } catch (error) {
+      this._fts5Available = false;
+      logger.warn('DB', 'FTS5 table creation failed — search will use ChromaDB and LIKE queries', {}, error instanceof Error ? error : undefined);
     }
   }
 
-  /**
-   * Escape FTS5 special characters in user input
-   * 
-   * FTS5 uses double quotes for phrase searches and treats certain characters
-   * as operators (*, AND, OR, NOT, parentheses, etc.). To prevent injection,
-   * we wrap user input in double quotes and escape internal quotes by doubling them.
-   * This converts any user input into a safe phrase search.
-   * 
-   * @param text - User input to escape for FTS5 MATCH queries
-   * @returns Safely escaped FTS5 query string
-   */
-  private escapeFTS5(text: string): string {
-    // Escape internal double quotes by doubling them (FTS5 standard)
-    // Then wrap the entire string in double quotes for phrase search
-    return `"${text.replace(/"/g, '""')}"`;
+  private isFts5Available(): boolean {
+    try {
+      this.db.run('CREATE VIRTUAL TABLE _fts5_probe USING fts5(test_column)');
+      this.db.run('DROP TABLE _fts5_probe');
+      return true;
+    } catch (error) {
+      logger.debug('DB', 'FTS5 probe failed — FTS5 unavailable on this platform', undefined, error instanceof Error ? error : new Error(String(error)));
+      return false;
+    }
   }
 
-  /**
-   * Build WHERE clause for structured filters
-   */
+  private createFTSTablesAndTriggers(): void {
+    this.db.run(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts USING fts5(
+        title,
+        subtitle,
+        narrative,
+        text,
+        facts,
+        concepts,
+        content='observations',
+        content_rowid='id'
+      );
+    `);
+
+    this.db.run(`
+      INSERT INTO observations_fts(rowid, title, subtitle, narrative, text, facts, concepts)
+      SELECT id, title, subtitle, narrative, text, facts, concepts
+      FROM observations;
+    `);
+
+    this.db.run(`
+      CREATE TRIGGER IF NOT EXISTS observations_ai AFTER INSERT ON observations BEGIN
+        INSERT INTO observations_fts(rowid, title, subtitle, narrative, text, facts, concepts)
+        VALUES (new.id, new.title, new.subtitle, new.narrative, new.text, new.facts, new.concepts);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS observations_ad AFTER DELETE ON observations BEGIN
+        INSERT INTO observations_fts(observations_fts, rowid, title, subtitle, narrative, text, facts, concepts)
+        VALUES('delete', old.id, old.title, old.subtitle, old.narrative, old.text, old.facts, old.concepts);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS observations_au AFTER UPDATE ON observations BEGIN
+        INSERT INTO observations_fts(observations_fts, rowid, title, subtitle, narrative, text, facts, concepts)
+        VALUES('delete', old.id, old.title, old.subtitle, old.narrative, old.text, old.facts, old.concepts);
+        INSERT INTO observations_fts(rowid, title, subtitle, narrative, text, facts, concepts)
+        VALUES (new.id, new.title, new.subtitle, new.narrative, new.text, new.facts, new.concepts);
+      END;
+    `);
+
+    this.db.run(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS session_summaries_fts USING fts5(
+        request,
+        investigated,
+        learned,
+        completed,
+        next_steps,
+        notes,
+        content='session_summaries',
+        content_rowid='id'
+      );
+    `);
+
+    this.db.run(`
+      INSERT INTO session_summaries_fts(rowid, request, investigated, learned, completed, next_steps, notes)
+      SELECT id, request, investigated, learned, completed, next_steps, notes
+      FROM session_summaries;
+    `);
+
+    this.db.run(`
+      CREATE TRIGGER IF NOT EXISTS session_summaries_ai AFTER INSERT ON session_summaries BEGIN
+        INSERT INTO session_summaries_fts(rowid, request, investigated, learned, completed, next_steps, notes)
+        VALUES (new.id, new.request, new.investigated, new.learned, new.completed, new.next_steps, new.notes);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS session_summaries_ad AFTER DELETE ON session_summaries BEGIN
+        INSERT INTO session_summaries_fts(session_summaries_fts, rowid, request, investigated, learned, completed, next_steps, notes)
+        VALUES('delete', old.id, old.request, old.investigated, old.learned, old.completed, old.next_steps, old.notes);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS session_summaries_au AFTER UPDATE ON session_summaries BEGIN
+        INSERT INTO session_summaries_fts(session_summaries_fts, rowid, request, investigated, learned, completed, next_steps, notes)
+        VALUES('delete', old.id, old.request, old.investigated, old.learned, old.completed, old.next_steps, old.notes);
+        INSERT INTO session_summaries_fts(rowid, request, investigated, learned, completed, next_steps, notes)
+        VALUES (new.id, new.request, new.investigated, new.learned, new.completed, new.next_steps, new.notes);
+      END;
+    `);
+  }
+
   private buildFilterClause(
     filters: SearchFilters,
     params: any[],
@@ -161,13 +158,24 @@ export class SessionSearch {
   ): string {
     const conditions: string[] = [];
 
-    // Project filter
     if (filters.project) {
       conditions.push(`${tableAlias}.project = ?`);
       params.push(filters.project);
     }
 
-    // Type filter (for observations only)
+    // Source-scoping (#2389): when a platformSource is supplied, restrict to
+    // rows whose owning sdk_session has that platform_source. observations and
+    // session_summaries both carry memory_session_id, which is the FK into
+    // sdk_sessions. COALESCE mirrors PaginationHelper: legacy rows with a NULL
+    // platform_source are treated as 'claude' so they never bleed into a
+    // codex/other-agent search.
+    if (filters.platformSource) {
+      conditions.push(
+        `COALESCE(NULLIF((SELECT s2.platform_source FROM sdk_sessions s2 WHERE s2.memory_session_id = ${tableAlias}.memory_session_id), ''), '${DEFAULT_PLATFORM_SOURCE}') = ?`
+      );
+      params.push(normalizePlatformSource(filters.platformSource));
+    }
+
     if (filters.type) {
       if (Array.isArray(filters.type)) {
         const placeholders = filters.type.map(() => '?').join(',');
@@ -179,7 +187,6 @@ export class SessionSearch {
       }
     }
 
-    // Date range filter
     if (filters.dateRange) {
       const { start, end } = filters.dateRange;
       if (start) {
@@ -194,7 +201,6 @@ export class SessionSearch {
       }
     }
 
-    // Concepts filter (JSON array search)
     if (filters.concepts) {
       const concepts = Array.isArray(filters.concepts) ? filters.concepts : [filters.concepts];
       const conceptConditions = concepts.map(() => {
@@ -206,7 +212,6 @@ export class SessionSearch {
       }
     }
 
-    // Files filter (JSON array search)
     if (filters.files) {
       const files = Array.isArray(filters.files) ? filters.files : [filters.files];
       const fileConditions = files.map(() => {
@@ -226,9 +231,6 @@ export class SessionSearch {
     return conditions.length > 0 ? conditions.join(' AND ') : '';
   }
 
-  /**
-   * Build ORDER BY clause
-   */
   private buildOrderClause(orderBy: SearchOptions['orderBy'] = 'relevance', hasFTS: boolean = true, ftsTable: string = 'observations_fts'): string {
     switch (orderBy) {
       case 'relevance':
@@ -242,133 +244,135 @@ export class SessionSearch {
     }
   }
 
-  /**
-   * Search observations using FTS5 full-text search
-   */
-  searchObservations(query: string, options: SearchOptions = {}): ObservationSearchResult[] {
+  searchObservations(query: string | undefined, options: SearchOptions = {}): ObservationSearchResult[] {
     const params: any[] = [];
     const { limit = 50, offset = 0, orderBy = 'relevance', ...filters } = options;
 
-    // Build FTS5 match query
-    const ftsQuery = this.escapeFTS5(query);
-    params.push(ftsQuery);
+    if (!query) {
+      const filterClause = this.buildFilterClause(filters, params, 'o');
+      if (!filterClause) {
+        throw new AppError(SessionSearch.MISSING_SEARCH_INPUT_MESSAGE, 400, 'INVALID_SEARCH_REQUEST');
+      }
 
-    // Build filter conditions
-    const filterClause = this.buildFilterClause(filters, params, 'o');
-    const whereClause = filterClause ? `AND ${filterClause}` : '';
+      const orderClause = this.buildOrderClause(orderBy, false);
 
-    // Build ORDER BY
-    const orderClause = this.buildOrderClause(orderBy, true);
+      const sql = `
+        SELECT o.*, o.discovery_tokens
+        FROM observations o
+        WHERE ${filterClause}
+        ${orderClause}
+        LIMIT ? OFFSET ?
+      `;
 
-    // Main query with FTS5
-    const sql = `
-      SELECT
-        o.*,
-        observations_fts.rank as rank
-      FROM observations o
-      JOIN observations_fts ON o.id = observations_fts.rowid
-      WHERE observations_fts MATCH ?
-      ${whereClause}
-      ${orderClause}
-      LIMIT ? OFFSET ?
-    `;
-
-    params.push(limit, offset);
-
-    const results = this.db.prepare(sql).all(...params) as ObservationSearchResult[];
-
-    // Normalize rank to score (0-1, higher is better)
-    if (results.length > 0) {
-      const minRank = Math.min(...results.map(r => r.rank || 0));
-      const maxRank = Math.max(...results.map(r => r.rank || 0));
-      const range = maxRank - minRank || 1;
-
-      results.forEach(r => {
-        if (r.rank !== undefined) {
-          // Invert rank (lower rank = better match) and normalize to 0-1
-          r.score = 1 - ((r.rank - minRank) / range);
-        }
-      });
+      params.push(limit, offset);
+      return this.db.prepare(sql).all(...params) as ObservationSearchResult[];
     }
 
-    return results;
+    if (this._fts5Available) {
+      const filterClause = this.buildFilterClause(filters, params, 'o');
+      const orderClause = this.buildOrderClause(orderBy, true, 'observations_fts');
+
+      const sql = `
+        SELECT o.*, o.discovery_tokens
+        FROM observations o
+        JOIN observations_fts ON observations_fts.rowid = o.id
+        WHERE observations_fts MATCH ?
+        ${filterClause ? 'AND ' + filterClause : ''}
+        ${orderClause}
+        LIMIT ? OFFSET ?
+      `;
+
+      const escapedQuery = '"' + query.replace(/"/g, '""') + '"';
+      params.unshift(escapedQuery);
+      params.push(limit, offset);
+
+      try {
+        return this.db.prepare(sql).all(...params) as ObservationSearchResult[];
+      } catch (error) {
+        logger.warn('DB', 'FTS5 observation search failed', {}, error instanceof Error ? error : undefined);
+        throw error;
+      }
+    }
+
+    logger.warn('DB', 'Text search unavailable: ChromaDB disabled and FTS5 not available');
+    return [];
   }
 
-  /**
-   * Search session summaries using FTS5 full-text search
-   */
-  searchSessions(query: string, options: SearchOptions = {}): SessionSummarySearchResult[] {
+  searchSessions(query: string | undefined, options: SearchOptions = {}): SessionSummarySearchResult[] {
     const params: any[] = [];
     const { limit = 50, offset = 0, orderBy = 'relevance', ...filters } = options;
 
-    // Build FTS5 match query
-    const ftsQuery = this.escapeFTS5(query);
-    params.push(ftsQuery);
+    if (!query) {
+      const filterOptions = { ...filters };
+      delete filterOptions.type;
+      const filterClause = this.buildFilterClause(filterOptions, params, 's');
+      if (!filterClause) {
+        throw new AppError(SessionSearch.MISSING_SEARCH_INPUT_MESSAGE, 400, 'INVALID_SEARCH_REQUEST');
+      }
 
-    // Build filter conditions (without type filter - not applicable to summaries)
-    const filterOptions = { ...filters };
-    delete filterOptions.type;
-    const filterClause = this.buildFilterClause(filterOptions, params, 's');
-    const whereClause = filterClause ? `AND ${filterClause}` : '';
+      const orderClause = orderBy === 'date_asc'
+        ? 'ORDER BY s.created_at_epoch ASC'
+        : 'ORDER BY s.created_at_epoch DESC';
 
-    // Note: session_summaries don't have files_read/files_modified in the same way
-    // We'll need to adjust the filter clause
-    const adjustedWhereClause = whereClause.replace(/files_read/g, 'files_read').replace(/files_modified/g, 'files_edited');
+      const sql = `
+        SELECT s.*, s.discovery_tokens
+        FROM session_summaries s
+        WHERE ${filterClause}
+        ${orderClause}
+        LIMIT ? OFFSET ?
+      `;
 
-    // Build ORDER BY
-    const orderClause = orderBy === 'relevance'
-      ? 'ORDER BY session_summaries_fts.rank ASC'
-      : orderBy === 'date_asc'
-      ? 'ORDER BY s.created_at_epoch ASC'
-      : 'ORDER BY s.created_at_epoch DESC';
-
-    // Main query with FTS5
-    const sql = `
-      SELECT
-        s.*,
-        session_summaries_fts.rank as rank
-      FROM session_summaries s
-      JOIN session_summaries_fts ON s.id = session_summaries_fts.rowid
-      WHERE session_summaries_fts MATCH ?
-      ${adjustedWhereClause}
-      ${orderClause}
-      LIMIT ? OFFSET ?
-    `;
-
-    params.push(limit, offset);
-
-    const results = this.db.prepare(sql).all(...params) as SessionSummarySearchResult[];
-
-    // Normalize rank to score
-    if (results.length > 0) {
-      const minRank = Math.min(...results.map(r => r.rank || 0));
-      const maxRank = Math.max(...results.map(r => r.rank || 0));
-      const range = maxRank - minRank || 1;
-
-      results.forEach(r => {
-        if (r.rank !== undefined) {
-          r.score = 1 - ((r.rank - minRank) / range);
-        }
-      });
+      params.push(limit, offset);
+      return this.db.prepare(sql).all(...params) as SessionSummarySearchResult[];
     }
 
-    return results;
+    if (this._fts5Available) {
+      const filterOptions = { ...filters };
+      delete filterOptions.type;
+      const filterClause = this.buildFilterClause(filterOptions, params, 's');
+
+      const orderClause = orderBy === 'date_asc'
+        ? 'ORDER BY s.created_at_epoch ASC'
+        : orderBy === 'date_desc'
+          ? 'ORDER BY s.created_at_epoch DESC'
+          : 'ORDER BY session_summaries_fts.rank ASC';
+
+      const sql = `
+        SELECT s.*, s.discovery_tokens
+        FROM session_summaries s
+        JOIN session_summaries_fts ON session_summaries_fts.rowid = s.id
+        WHERE session_summaries_fts MATCH ?
+        ${filterClause ? 'AND ' + filterClause : ''}
+        ${orderClause}
+        LIMIT ? OFFSET ?
+      `;
+
+      const escapedQuery = '"' + query.replace(/"/g, '""') + '"';
+      params.unshift(escapedQuery);
+      params.push(limit, offset);
+
+      try {
+        return this.db.prepare(sql).all(...params) as SessionSummarySearchResult[];
+      } catch (error) {
+        logger.warn('DB', 'FTS5 session search failed', {}, error instanceof Error ? error : undefined);
+        throw error;
+      }
+    }
+
+    logger.warn('DB', 'Text search unavailable: ChromaDB disabled and FTS5 not available');
+    return [];
   }
 
-  /**
-   * Find observations by concept tag
-   */
   findByConcept(concept: string, options: SearchOptions = {}): ObservationSearchResult[] {
     const params: any[] = [];
     const { limit = 50, offset = 0, orderBy = 'date_desc', ...filters } = options;
 
-    // Add concept to filters
     const conceptFilters = { ...filters, concepts: concept };
     const filterClause = this.buildFilterClause(conceptFilters, params, 'o');
     const orderClause = this.buildOrderClause(orderBy, false);
 
     const sql = `
-      SELECT o.*
+      SELECT o.*, o.discovery_tokens
       FROM observations o
       WHERE ${filterClause}
       ${orderClause}
@@ -380,42 +384,84 @@ export class SessionSearch {
     return this.db.prepare(sql).all(...params) as ObservationSearchResult[];
   }
 
-  /**
-   * Find observations and summaries by file path
-   */
+  private hasDirectChildFile(obs: ObservationSearchResult, folderPath: string): boolean {
+    const checkFiles = (filesJson: string | null): boolean => {
+      if (!filesJson) return false;
+      try {
+        const files = JSON.parse(filesJson);
+        if (Array.isArray(files)) {
+          return files.some(f => isDirectChild(f, folderPath));
+        }
+      } catch (error) {
+        logger.debug('DB', `Failed to parse files JSON for observation ${obs.id}`, undefined, error instanceof Error ? error : undefined);
+      }
+      return false;
+    };
+
+    return checkFiles(obs.files_modified) || checkFiles(obs.files_read);
+  }
+
+  private hasDirectChildFileSession(session: SessionSummarySearchResult, folderPath: string): boolean {
+    const checkFiles = (filesJson: string | null): boolean => {
+      if (!filesJson) return false;
+      try {
+        const files = JSON.parse(filesJson);
+        if (Array.isArray(files)) {
+          return files.some(f => isDirectChild(f, folderPath));
+        }
+      } catch (error) {
+        logger.debug('DB', `Failed to parse files JSON for session summary ${session.id}`, undefined, error instanceof Error ? error : undefined);
+      }
+      return false;
+    };
+
+    return checkFiles(session.files_read) || checkFiles(session.files_edited);
+  }
+
   findByFile(filePath: string, options: SearchOptions = {}): {
     observations: ObservationSearchResult[];
     sessions: SessionSummarySearchResult[];
   } {
     const params: any[] = [];
-    const { limit = 50, offset = 0, orderBy = 'date_desc', ...filters } = options;
+    const { limit = 50, offset = 0, orderBy = 'date_desc', isFolder = false, ...filters } = options;
 
-    // Add file to filters
+    const queryLimit = isFolder ? limit * 3 : limit;
+
     const fileFilters = { ...filters, files: filePath };
     const filterClause = this.buildFilterClause(fileFilters, params, 'o');
     const orderClause = this.buildOrderClause(orderBy, false);
 
     const observationsSql = `
-      SELECT o.*
+      SELECT o.*, o.discovery_tokens
       FROM observations o
       WHERE ${filterClause}
       ${orderClause}
       LIMIT ? OFFSET ?
     `;
 
-    params.push(limit, offset);
+    params.push(queryLimit, offset);
 
-    const observations = this.db.prepare(observationsSql).all(...params) as ObservationSearchResult[];
+    let observations = this.db.prepare(observationsSql).all(...params) as ObservationSearchResult[];
 
-    // For session summaries, search files_read and files_edited
+    if (isFolder) {
+      observations = observations.filter(obs => this.hasDirectChildFile(obs, filePath)).slice(0, limit);
+    }
+
     const sessionParams: any[] = [];
     const sessionFilters = { ...filters };
-    delete sessionFilters.type; // Remove type filter for sessions
+    delete sessionFilters.type; 
 
     const baseConditions: string[] = [];
     if (sessionFilters.project) {
       baseConditions.push('s.project = ?');
       sessionParams.push(sessionFilters.project);
+    }
+
+    if (sessionFilters.platformSource) {
+      baseConditions.push(
+        `COALESCE(NULLIF((SELECT s2.platform_source FROM sdk_sessions s2 WHERE s2.memory_session_id = s.memory_session_id), ''), '${DEFAULT_PLATFORM_SOURCE}') = ?`
+      );
+      sessionParams.push(normalizePlatformSource(sessionFilters.platformSource));
     }
 
     if (sessionFilters.dateRange) {
@@ -432,7 +478,6 @@ export class SessionSearch {
       }
     }
 
-    // File condition
     baseConditions.push(`(
       EXISTS (SELECT 1 FROM json_each(s.files_read) WHERE value LIKE ?)
       OR EXISTS (SELECT 1 FROM json_each(s.files_edited) WHERE value LIKE ?)
@@ -440,23 +485,24 @@ export class SessionSearch {
     sessionParams.push(`%${filePath}%`, `%${filePath}%`);
 
     const sessionsSql = `
-      SELECT s.*
+      SELECT s.*, s.discovery_tokens
       FROM session_summaries s
       WHERE ${baseConditions.join(' AND ')}
       ORDER BY s.created_at_epoch DESC
       LIMIT ? OFFSET ?
     `;
 
-    sessionParams.push(limit, offset);
+    sessionParams.push(queryLimit, offset);
 
-    const sessions = this.db.prepare(sessionsSql).all(...sessionParams) as SessionSummarySearchResult[];
+    let sessions = this.db.prepare(sessionsSql).all(...sessionParams) as SessionSummarySearchResult[];
+
+    if (isFolder) {
+      sessions = sessions.filter(s => this.hasDirectChildFileSession(s, filePath)).slice(0, limit);
+    }
 
     return { observations, sessions };
   }
 
-  /**
-   * Find observations by type
-   */
   findByType(
     type: ObservationRow['type'] | ObservationRow['type'][],
     options: SearchOptions = {}
@@ -464,13 +510,12 @@ export class SessionSearch {
     const params: any[] = [];
     const { limit = 50, offset = 0, orderBy = 'date_desc', ...filters } = options;
 
-    // Add type to filters
     const typeFilters = { ...filters, type };
     const filterClause = this.buildFilterClause(typeFilters, params, 'o');
     const orderClause = this.buildOrderClause(orderBy, false);
 
     const sql = `
-      SELECT o.*
+      SELECT o.*, o.discovery_tokens
       FROM observations o
       WHERE ${filterClause}
       ${orderClause}
@@ -482,22 +527,19 @@ export class SessionSearch {
     return this.db.prepare(sql).all(...params) as ObservationSearchResult[];
   }
 
-  /**
-   * Search user prompts with full-text search
-   */
-  searchUserPrompts(query: string, options: SearchOptions = {}): UserPromptSearchResult[] {
+  searchUserPrompts(query: string | undefined, options: SearchOptions = {}): UserPromptSearchResult[] {
     const params: any[] = [];
     const { limit = 20, offset = 0, orderBy = 'relevance', ...filters } = options;
 
-    // Build FTS5 match query
-    const ftsQuery = this.escapeFTS5(query);
-    params.push(ftsQuery);
-
-    // Build filter conditions (join with sdk_sessions for project filtering)
     const baseConditions: string[] = [];
     if (filters.project) {
       baseConditions.push('s.project = ?');
       params.push(filters.project);
+    }
+
+    if (filters.platformSource) {
+      baseConditions.push(`COALESCE(NULLIF(s.platform_source, ''), '${DEFAULT_PLATFORM_SOURCE}') = ?`);
+      params.push(normalizePlatformSource(filters.platformSource));
     }
 
     if (filters.dateRange) {
@@ -514,72 +556,59 @@ export class SessionSearch {
       }
     }
 
-    const whereClause = baseConditions.length > 0 ? `AND ${baseConditions.join(' AND ')}` : '';
+    if (!query) {
+      if (baseConditions.length === 0) {
+        throw new AppError(SessionSearch.MISSING_SEARCH_INPUT_MESSAGE, 400, 'INVALID_SEARCH_REQUEST');
+      }
 
-    // Build ORDER BY
-    const orderClause = orderBy === 'relevance'
-      ? 'ORDER BY user_prompts_fts.rank ASC'
-      : orderBy === 'date_asc'
+      const whereClause = `WHERE ${baseConditions.join(' AND ')}`;
+      const orderClause = orderBy === 'date_asc'
+        ? 'ORDER BY up.created_at_epoch ASC'
+        : 'ORDER BY up.created_at_epoch DESC';
+
+      const sql = `
+        SELECT
+          up.*,
+          s.project,
+          s.memory_session_id,
+          COALESCE(NULLIF(s.platform_source, ''), '${DEFAULT_PLATFORM_SOURCE}') as platform_source
+        FROM user_prompts up
+        JOIN sdk_sessions s ON up.session_db_id = s.id
+        ${whereClause}
+        ${orderClause}
+        LIMIT ? OFFSET ?
+      `;
+
+      params.push(limit, offset);
+      return this.db.prepare(sql).all(...params) as UserPromptSearchResult[];
+    }
+
+    const escapedQuery = query.replace(/[\\%_]/g, '\\$&');
+    baseConditions.push("up.prompt_text LIKE ? ESCAPE '\\'");
+    params.push(`%${escapedQuery}%`);
+
+    const whereClause = `WHERE ${baseConditions.join(' AND ')}`;
+    const orderClause = orderBy === 'date_asc'
       ? 'ORDER BY up.created_at_epoch ASC'
       : 'ORDER BY up.created_at_epoch DESC';
 
-    // Main query with FTS5 (join sdk_sessions for project filtering)
     const sql = `
       SELECT
         up.*,
-        user_prompts_fts.rank as rank
+        s.project,
+        s.memory_session_id,
+        COALESCE(NULLIF(s.platform_source, ''), '${DEFAULT_PLATFORM_SOURCE}') as platform_source
       FROM user_prompts up
-      JOIN user_prompts_fts ON up.id = user_prompts_fts.rowid
-      JOIN sdk_sessions s ON up.claude_session_id = s.claude_session_id
-      WHERE user_prompts_fts MATCH ?
+      JOIN sdk_sessions s ON up.session_db_id = s.id
       ${whereClause}
       ${orderClause}
       LIMIT ? OFFSET ?
     `;
 
     params.push(limit, offset);
-
-    const results = this.db.prepare(sql).all(...params) as UserPromptSearchResult[];
-
-    // Normalize rank to score
-    if (results.length > 0) {
-      const minRank = Math.min(...results.map(r => r.rank || 0));
-      const maxRank = Math.max(...results.map(r => r.rank || 0));
-      const range = maxRank - minRank || 1;
-
-      results.forEach(r => {
-        if (r.rank !== undefined) {
-          r.score = 1 - ((r.rank - minRank) / range);
-        }
-      });
-    }
-
-    return results;
+    return this.db.prepare(sql).all(...params) as UserPromptSearchResult[];
   }
 
-  /**
-   * Get all prompts for a session by claude_session_id
-   */
-  getUserPromptsBySession(claudeSessionId: string): UserPromptRow[] {
-    const stmt = this.db.prepare(`
-      SELECT
-        id,
-        claude_session_id,
-        prompt_number,
-        prompt_text,
-        created_at,
-        created_at_epoch
-      FROM user_prompts
-      WHERE claude_session_id = ?
-      ORDER BY prompt_number ASC
-    `);
-
-    return stmt.all(claudeSessionId) as UserPromptRow[];
-  }
-
-  /**
-   * Close the database connection
-   */
   close(): void {
     this.db.close();
   }
